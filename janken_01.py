@@ -197,6 +197,12 @@ def main():
     janken_start_time = 0
     result_display_time = 0
 
+    # 学習モード用の変数を追加
+    last_log_time = 0
+    log_interval = 0.3 # 0.3秒に1回データを記録
+    data_counts = {label_id: 0 for label_id in LABELS.keys()}
+    notification_text = ""
+    notification_time = 0
 
     while cap.isOpened():
         success, image = cap.read()
@@ -211,26 +217,34 @@ def main():
         image.flags.writeable = True
         image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
 
-        # --- 手の検出と特徴量抽出 (変更なし) ---
+        # --- 手の検出と特徴量抽出 ---
+        current_features = None # 現在フレームの特徴量を保持
         if results.multi_hand_landmarks:
             for hand_landmarks in results.multi_hand_landmarks:
                 mp_drawing.draw_landmarks(image, hand_landmarks, mp_hands.HAND_CONNECTIONS)
                 features = extract_features(hand_landmarks)
+                current_features = features # 特徴量を保持
                 if mode == MODE_JANKEN and model:
                     try:
                         predicted_id = model.predict([features])[0]
                         current_player_hand = LABELS.get(int(predicted_id), HAND_UNKNOWN)
                     except Exception:
                         current_player_hand = HAND_UNKNOWN
-                elif mode == MODE_LEARNING:
-                    # (学習モードの処理)
-                    pass 
         else:
             current_player_hand = HAND_UNKNOWN
         
-        # --- モード切替 (変更なし) ---
+        # --- モード切替 ---
         if key == ord('l'):
             mode = MODE_LEARNING
+            # 学習モードに入った時に既存のデータ件数をカウント
+            try:
+                data = np.loadtxt(DATA_FILE, delimiter=',', dtype=np.float32)
+                # 各ラベルのデータ数をカウント
+                for label_id in LABELS.keys():
+                    data_counts[label_id] = int(np.sum(data[:, 0] == label_id))
+            except (FileNotFoundError, ValueError):
+                # ファイルがない、または空の場合は0で初期化
+                data_counts = {label_id: 0 for label_id in LABELS.keys()}
             print("学習モードに切り替えました。")
         elif key == ord('j'):
             mode = MODE_JANKEN
@@ -291,13 +305,56 @@ def main():
 
         elif mode == MODE_LEARNING:
             image = put_text_japanese(image, "[学習モード]", (10, 70), 30, (0, 255, 255))
-            # (学習モードの表示)
-            pass
+            
+            # 操作方法とデータ数を表示
+            y_offset = 110
+            image = put_text_japanese(image, "キーを長押ししてデータを記録:", (10, y_offset), 20, (255, 255, 255))
+            image = put_text_japanese(image, f"[g] {HAND_ROCK}: {data_counts.get(LABEL_IDS[HAND_ROCK], 0)}件", (20, y_offset + 30), 20, (255, 255, 255))
+            image = put_text_japanese(image, f"[c] {HAND_SCISSORS}: {data_counts.get(LABEL_IDS[HAND_SCISSORS], 0)}件", (20, y_offset + 60), 20, (255, 255, 255))
+            image = put_text_japanese(image, f"[p] {HAND_PAPER}: {data_counts.get(LABEL_IDS[HAND_PAPER], 0)}件", (20, y_offset + 90), 20, (255, 255, 255))
+            image = put_text_japanese(image, "[t]キーでモデルを学習", (10, y_offset + 130), 20, (0, 255, 255))
+
+            # データ収集キーの処理
+            collect_label_id = None
+            if key == ord('g'): collect_label_id = LABEL_IDS[HAND_ROCK]
+            elif key == ord('c'): collect_label_id = LABEL_IDS[HAND_SCISSORS]
+            elif key == ord('p'): collect_label_id = LABEL_IDS[HAND_PAPER]
+
+            if collect_label_id is not None and current_features:
+                # 一定間隔でデータを記録
+                current_time = time.time()
+                if current_time - last_log_time > log_interval:
+                    log_data(collect_label_id, current_features)
+                    data_counts[collect_label_id] += 1
+                    last_log_time = current_time
+                    print(f"{LABELS[collect_label_id]}のデータを記録しました。合計: {data_counts[collect_label_id]}件")
+            
+            # モデル学習キーの処理
+            if key == ord('t'):
+                print("モデルの学習を開始します...")
+                new_model = train_model()
+                if new_model:
+                    model = new_model # 学習したモデルを現在のモデルとして設定
+                    notification_text, notification_time = "学習完了！", time.time()
+                else:
+                    notification_text, notification_time = "学習失敗...", time.time()
 
         # 現在認識している手を表示
         display_hand = player_hand_locked if game_state == STATE_RESULT else current_player_hand
         image = put_text_japanese(image, f"あなた: {display_hand}", (10, 30), 30, (255, 255, 255))
         
+        # 操作方法を画面下部に表示
+        h, w = image.shape[:2]
+        mode_text = "モード切替: [l] 学習, [j] じゃんけん"
+        quit_text = "終了: [q]"
+        image = put_text_japanese(image, mode_text, (10, h - 45), 20, (255, 255, 255))
+        image = put_text_japanese(image, quit_text, (10, h - 25), 20, (255, 255, 255))
+
+        # 学習完了/失敗メッセージを2秒間表示
+        if time.time() - notification_time < 2.0:
+            color = (0, 255, 0) if "完了" in notification_text else (0, 0, 255)
+            image = put_text_japanese(image, notification_text, (150, 250), 50, color)
+
         cv2.imshow('Janken with Camera', image)
 
     hands.close()
