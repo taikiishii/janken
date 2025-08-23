@@ -196,6 +196,7 @@ def main():
     result = ""
     janken_start_time = 0
     result_display_time = 0
+    rock_detection_start_time = 0 # グーを検出し始めた時間
 
     # 学習モード用の変数を追加
     last_log_time = 0
@@ -257,10 +258,29 @@ def main():
             
             # 1. 待機状態 (STATE_WAITING)
             elif game_state == STATE_WAITING:
-                image = put_text_japanese(image, "'s'キーで勝負！", (150, 80), 40, (255, 0, 0))
-                if key == ord('s'):
-                    game_state = STATE_JANKEN
-                    janken_start_time = time.time()
+                image = put_text_japanese(image, "グーを1秒間だして勝負！", (100, 70), 35, (255, 0, 0))
+
+                # グーを検出しているかチェック
+                if current_player_hand == HAND_ROCK:
+                    if rock_detection_start_time == 0:
+                        # グーを検出し始めた時間を記録
+                        rock_detection_start_time = time.time()
+
+                    # グーを出し続けている時間をプログレスバーで表示
+                    rock_duration = time.time() - rock_detection_start_time
+                    progress = min(rock_duration / 1.0, 1.0) # 1.0秒を100%とする
+                    progress_bar_width = int(400 * progress)
+                    cv2.rectangle(image, (120, 115), (120 + 400, 140), (100, 100, 100), -1)
+                    cv2.rectangle(image, (120, 115), (120 + progress_bar_width, 140), (0, 255, 0), -1)
+
+                    # グーを1秒以上出し続けているかチェック
+                    if rock_duration >= 1.0:
+                        game_state = STATE_JANKEN
+                        janken_start_time = time.time()
+                        rock_detection_start_time = 0 # リセット
+                else:
+                    # グー以外の手が出されたらタイマーをリセット
+                    rock_detection_start_time = 0
                     
             # 2. じゃんけん実行中 (STATE_JANKEN)
             elif game_state == STATE_JANKEN:
