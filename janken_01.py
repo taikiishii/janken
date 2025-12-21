@@ -1,5 +1,3 @@
-# janken_with_camera.py
-
 import cv2
 import mediapipe as mp
 import random
@@ -9,6 +7,20 @@ import numpy as np
 import csv
 import joblib
 from sklearn.neighbors import KNeighborsClassifier
+import threading
+import queue
+import warnings
+import subprocess
+import os
+
+# suppress noisy protobuf deprecation warning from MediaPipe
+warnings.filterwarnings("ignore", message=".*GetPrototype.*", module="google.protobuf.symbol_database")
+
+TTS_AVAILABLE = os.name == 'nt'  # Windows 固有の TTS を使う
+
+# TTS 設定（スピード: -10～10、音量: 0～100）
+TTS_RATE = -1      # 0 = 通常速度、正数 = 高速、負数 = 低速
+TTS_VOLUME = 100  # 100 = 最大音量
 
 # --- 定数定義 ---
 # ゲームの状態
@@ -146,10 +158,63 @@ def overlay_image(background, overlay, x, y):
     return background
 
 def main():
-    # --- 初期設定 (変更なし) ---
+    # --- 初期設定 ---
     mp_hands = mp.solutions.hands
     hands = mp_hands.Hands(max_num_hands=1, min_detection_confidence=0.7, min_tracking_confidence=0.5)
     mp_drawing = mp.solutions.drawing_utils
+    
+    WINDOW_NAME = 'Janken with Camera' # ウィンドウ名を定義
+
+    # 合成音声用フラグ / 同期用イベント
+    speak_start_spoken = False
+    speak_janken_spoken = False
+    speak_pon_spoken = False
+    speak_start_done = threading.Event()
+    speak_janken_done = threading.Event()
+    speak_pon_done = threading.Event()
+    # TTSキューとワーカー
+    tts_queue = None
+    tts_thread = None
+    def tts_worker(q: "queue.Queue"):
+        """PowerShell の SAPI を使用した音声出力ワーカー"""
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            text, done_event = item
+            if text:
+                try:
+                    # PowerShell でテキストを音声化（スピードと音量を設定）
+                    ps_cmd = f'Add-Type -AssemblyName System.Speech; ' \
+                             f'$spk = New-Object System.Speech.Synthesis.SpeechSynthesizer; ' \
+                             f'$spk.Rate = {TTS_RATE}; ' \
+                             f'$spk.Volume = {TTS_VOLUME}; ' \
+                             f'$spk.Speak(\'{text}\')'
+                    subprocess.run(
+                        ['powershell', '-Command', ps_cmd],
+                        capture_output=True,
+                        timeout=10
+                    )
+                except Exception:
+                    pass
+            if done_event:
+                try:
+                    done_event.set()
+                except Exception:
+                    pass
+
+    if TTS_AVAILABLE:
+        tts_queue = queue.Queue()
+        tts_thread = threading.Thread(target=tts_worker, args=(tts_queue,), daemon=True)
+        tts_thread.start()
+
+    # --- ウィンドウ設定の修正 ---
+    # まずウィンドウを作成し、通常のサイズ変更を可能にする (cv2.WINDOW_NORMAL)
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    # ウィンドウを全画面表示モードに設定
+    cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    # --- 修正ここまで ---
+    
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         print("エラー: カメラを開けません。")
@@ -278,21 +343,61 @@ def main():
                         game_state = STATE_JANKEN
                         janken_start_time = time.time()
                         rock_detection_start_time = 0 # リセット
+                        # じゃんけん開始時に発話フラグとイベントをリセット
+                        speak_start_spoken = False
+                        speak_janken_spoken = False
+                        speak_pon_spoken = False
+                        speak_start_done.clear()
+                        speak_janken_done.clear()
+                        speak_pon_done.clear()
                 else:
                     # グー以外の手が出されたらタイマーをリセット
                     rock_detection_start_time = 0
                     
             # 2. じゃんけん実行中 (STATE_JANKEN)
             elif game_state == STATE_JANKEN:
-                elapsed_time = time.time() - janken_start_time
-                if elapsed_time < 1.5:
+                # イベントベースのフェーズ管理 — 各音声が完了するまで次へ進まない
+                if not speak_start_spoken:
+                    # フェーズ1: 「最初はグー」
                     image = put_text_japanese(image, "最初はグー...", (100, 150), 50, (255, 255, 0))
-                elif elapsed_time < 2.5:
+                    if TTS_AVAILABLE:
+                        speak_start_done.clear()
+                        try:
+                            tts_queue.put(("最初はグー", speak_start_done))
+                        except Exception:
+                            pass
+                    speak_start_spoken = True
+                elif not speak_start_done.is_set():
+                    # フェーズ1継続: 「最初はグー」の音声完了待機
+                    image = put_text_japanese(image, "最初はグー...", (100, 150), 50, (255, 255, 0))
+                elif not speak_janken_spoken:
+                    # フェーズ2: 「じゃんけん」
                     image = put_text_japanese(image, "じゃんけん...", (100, 150), 50, (0, 255, 255))
-                elif elapsed_time < 3.0:
+                    if TTS_AVAILABLE:
+                        speak_janken_done.clear()
+                        try:
+                            tts_queue.put(("じゃんけん", speak_janken_done))
+                        except Exception:
+                            pass
+                    speak_janken_spoken = True
+                elif not speak_janken_done.is_set():
+                    # フェーズ2継続: 「じゃんけん」の音声完了待機
+                    image = put_text_japanese(image, "じゃんけん...", (100, 150), 50, (0, 255, 255))
+                elif not speak_pon_spoken:
+                    # フェーズ3: 「ポン」
+                    image = put_text_japanese(image, "ポン！", (200, 150), 80, (0, 0, 255))
+                    if TTS_AVAILABLE:
+                        speak_pon_done.clear()
+                        try:
+                            tts_queue.put(("ポン", speak_pon_done))
+                        except Exception:
+                            pass
+                    speak_pon_spoken = True
+                elif not speak_pon_done.is_set():
+                    # フェーズ3継続: 「ポン」の音声完了待機
                     image = put_text_japanese(image, "ポン！", (200, 150), 80, (0, 0, 255))
                 else:
-                    # 3秒経過したら結果を判定
+                    # すべての音声完了 — 判定を実行
                     player_hand_locked = current_player_hand
                     computer_hand = random.choice(HAND_SIGNS)
                     result = determine_winner(player_hand_locked, computer_hand)
@@ -375,9 +480,17 @@ def main():
             color = (0, 255, 0) if "完了" in notification_text else (0, 0, 255)
             image = put_text_japanese(image, notification_text, (150, 250), 50, color)
 
-        cv2.imshow('Janken with Camera', image)
+        # 修正：WINDOW_NAMEを使用
+        cv2.imshow(WINDOW_NAME, image) 
 
     hands.close()
+    # TTSワーカー終了
+    if TTS_AVAILABLE and tts_queue is not None:
+        try:
+            tts_queue.put(None)
+            tts_thread.join(timeout=1.0)
+        except Exception:
+            pass
     cap.release()
     cv2.destroyAllWindows()
 
